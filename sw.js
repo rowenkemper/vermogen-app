@@ -1,5 +1,5 @@
 /* Bewaart het lege programma op het toestel, zodat de tool ook zonder internet opent. Er gaan geen gegevens door dit bestand. */
-const C='vermogen-bf9a41780b18';
+const C='vermogen-c8c789a7d5aa';
 self.addEventListener('install',e=>{e.waitUntil(caches.open(C).then(c=>c.addAll(['./','manifest.webmanifest','icoon-192.png','icoon-512.png'])).then(()=>self.skipWaiting()))});
 self.addEventListener('activate',e=>{e.waitUntil(caches.keys().then(k=>Promise.all(k.filter(x=>x!==C).map(x=>caches.delete(x)))).then(()=>self.clients.claim()))});
 self.addEventListener('fetch',e=>{
