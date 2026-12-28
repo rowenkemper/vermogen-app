@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="robots" content="noindex, nofollow">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; font-src data:; manifest-src 'self'; worker-src 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; font-src data:; manifest-src 'self'; worker-src 'self'; connect-src https://kluisdienst-production.up.railway.app">
 <meta name="theme-color" content="#1E1022">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
@@ -106,12 +106,12 @@ footer{color:var(--steen);font-size:.85rem;padding:16px 0 40px}
 <main id="slot" class="lock"></main>
 <div id="app" class="wrap" hidden>
   <header class="top">
-    <div><h1 id="titel"></h1><p class="muted small" id="stand"></p></div>
+    <div><h1 id="titel"></h1><p class="muted small" id="stand"></p><p class="muted small" id="sync" aria-live="polite"></p></div>
     <div class="acts"><button data-act="export">Versleuteld bestand opslaan</button> <button data-act="lock">Vergrendelen</button></div>
   </header>
   <nav aria-label="Onderdelen" id="nav"></nav>
   <div id="view"></div>
-  <footer>Deze tool rekent met jullie eigen cijfers en aannames en laat zien wat een keuze doet. Het is geen beleggingsadvies: jullie kiezen zelf. Alles staat versleuteld op dit apparaat; er gaat niets naar internet.</footer>
+  <footer>Deze tool rekent met jullie eigen cijfers en aannames en laat zien wat een keuze doet. Het is geen beleggingsadvies: jullie kiezen zelf. Alles staat versleuteld op dit apparaat. Alleen als jullie gelijklopen aanzetten, gaat er een versleutelde kopie naar een opslag die zonder jullie wachtzin niet te lezen is.</footer>
 </div>
 
 <script>
@@ -150,7 +150,71 @@ async function open(kluis,pw){
   if(k.iter!==ITER) return {st,salt:crypto.getRandomValues(new Uint8Array(16)),key:null,pw};
   return {st,salt:s,key:dk};
 }
-async function save(){ S.gewijzigd=new Date().toISOString(); localStorage.setItem(KEY,await seal()); }
+async function save(){ S.gewijzigd=new Date().toISOString(); localStorage.setItem(KEY,await seal()); if(S.sync){ teller++; const s=stat(); s.vuil=true; zetStat(s); planDuw(); } }
+
+/* ---------- gelijklopen tussen apparaten ----------
+   In de opslag staat alleen een versleuteld pakket. Uit kluisnaam en wachtzin worden op het apparaat
+   drie dingen afgeleid: het adres van het pakket, een schrijfbewijs en de sleutel. De dienst krijgt
+   de wachtzin en de sleutel nooit te zien. */
+const DIENST='https://kluisdienst-production.up.railway.app';
+let teller=0, duwT=null, bezig=false, syncTekst='', slotModus='nieuw';
+const stat=()=>{ try{ return JSON.parse(localStorage.getItem(KEY+'.sync'))||{rev:0,vuil:false}; }catch(x){ return {rev:0,vuil:false}; } };
+const zetStat=s=>localStorage.setItem(KEY+'.sync',JSON.stringify(s));
+const hex=u=>[...u].map(x=>x.toString(16).padStart(2,'0')).join('');
+async function sleutels(naam,pw){
+  const zout=new Uint8Array(await crypto.subtle.digest('SHA-256',te.encode('vermogenstool-kluis|'+naam.trim().toLowerCase())));
+  const base=await crypto.subtle.importKey('raw',te.encode(pw),'PBKDF2',false,['deriveBits']);
+  const b=new Uint8Array(await crypto.subtle.deriveBits({name:'PBKDF2',salt:zout,iterations:ITER,hash:'SHA-512'},base,640));
+  return {naam:naam.trim(),id:hex(b.slice(0,16)),token:hex(b.slice(16,48)),key:toB64(b.slice(48,80))};
+}
+async function verpak(st,k){
+  const sk=await crypto.subtle.importKey('raw',fromB64(k),'AES-GCM',false,['encrypt']), iv=crypto.getRandomValues(new Uint8Array(12));
+  const ct=new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM',iv},sk,te.encode(JSON.stringify(st))));
+  return JSON.stringify({iv:toB64(iv),data:toB64(ct)});
+}
+async function ontpak(blob,k){
+  const b=JSON.parse(blob), sk=await crypto.subtle.importKey('raw',fromB64(k),'AES-GCM',false,['decrypt']);
+  return JSON.parse(td.decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:fromB64(b.iv)},sk,fromB64(b.data))));
+}
+async function dienst(method,id,body){
+  const r=await fetch(DIENST+'/v/'+id,{method,cache:'no-store',referrerPolicy:'no-referrer',headers:body?{'Content-Type':'application/json'}:undefined,body:body?JSON.stringify(body):undefined});
+  return {status:r.status,data:await r.json().catch(()=>({}))};
+}
+function toonSync(t){ syncTekst=t; const el=$('#sync'); if(el) el.textContent=S&&S.sync?t:''; }
+function planDuw(){ clearTimeout(duwT); duwT=setTimeout(duw,1500); toonSync('Wijzigingen worden bijgewerkt…'); }
+async function neem(d){
+  const st=migreer(await ontpak(d.blob,S.sync.key)); if(!st.sync) st.sync=S.sync;
+  S=st; localStorage.setItem(KEY,await seal()); zetStat({rev:d.rev,vuil:false}); herteken(); toonSync('Bijgewerkt vanaf een ander apparaat');
+}
+async function duw(){
+  if(!S||!S.sync||bezig) return; if(!stat().vuil){ toonSync('Gelijk op al je apparaten'); return; } bezig=true; const t0=teller;
+  try{
+    const r=await dienst('PUT',S.sync.id,{token:S.sync.token,basis:stat().rev,blob:await verpak(S,S.sync.key)});
+    if(!S) return;
+    if(r.status===200){ zetStat({rev:r.data.rev,vuil:teller!==t0}); toonSync('Gelijk op al je apparaten'); if(teller!==t0) planDuw(); }
+    else if(r.status===409){
+      const g=await dienst('GET',S.sync.id); if(!S||g.status!==200) return;
+      const wanneer=g.data.gewijzigd?' op '+new Date(g.data.gewijzigd).toLocaleString('nl-NL',{dateStyle:'long',timeStyle:'short'}):'';
+      if(confirm('Op een ander apparaat is ook iets gewijzigd'+wanneer+'.\n\nKies OK om die versie te gebruiken.\nKies Annuleren om de versie van dit apparaat te houden; die vervangt dan de andere.')) await neem(g.data);
+      else { zetStat({rev:g.data.rev,vuil:true}); planDuw(); }
+    }
+    else toonSync('Bijwerken lukt nu niet. Je wijzigingen staan op dit apparaat en gaan later mee.');
+  }catch(x){ toonSync('Geen verbinding. Je wijzigingen staan op dit apparaat en gaan mee zodra er verbinding is.'); }
+  finally{ bezig=false; }
+}
+async function haal(){
+  if(!S||!S.sync||bezig) return; const s=stat(); if(s.vuil) return duw();
+  bezig=true; let daarna=false;
+  try{
+    const g=await dienst('GET',S.sync.id); if(!S) return;
+    if(g.status===404){ zetStat({rev:0,vuil:true}); daarna=true; }
+    else if(g.status===200){ if(g.data.rev>s.rev) await neem(g.data); else toonSync('Gelijk op al je apparaten'); }
+  }catch(x){ toonSync('Geen verbinding. Je werkt met wat op dit apparaat staat.'); }
+  finally{ bezig=false; }
+  if(daarna) duw();
+}
+document.addEventListener('visibilitychange',()=>{ if(!document.hidden) haal(); });
+setInterval(()=>{ if(!document.hidden) haal(); },60000);
 
 /* ---------- gegevens ---------- */
 function leeg(n1,n2){
@@ -242,6 +306,16 @@ function slot(msg){
     <p style="margin-top:14px"><button class="ghost" data-act="kies" style="width:100%">${pending?'Ander bestand kiezen':'Versleuteld bestand van je partner openen'}</button></p>
     ${pending?'<p style="margin-top:8px"><button class="ghost" data-act="annuleer" style="width:100%">Annuleren</button></p>':''}
     </div><input type="file" id="file" hidden>`;
+  } else if(slotModus==='aanmeld'){
+    el.innerHTML=`<div class="card"><h1>Aanmelden</h1>
+    <p class="muted" style="margin:8px 0 18px">Vul de kluisnaam en de wachtzin in van het huishouden dat al op een ander apparaat staat. De gegevens worden opgehaald en op dit apparaat ontsleuteld.</p>
+    <form id="f-aanmeld">
+    <div class="field"><label for="kn">Kluisnaam</label><input id="kn" required minlength="5" maxlength="80" autocomplete="username" autocapitalize="none" spellcheck="false"></div>
+    <div class="field"><label for="pw">Wachtzin</label><input id="pw" type="password" required autocomplete="current-password"></div>
+    <p class="err" role="alert" id="err">${esc(msg||'')}</p>
+    <button class="primary" style="width:100%">Aanmelden</button></form>
+    <p style="margin-top:14px"><button class="ghost" data-act="slotNieuw" style="width:100%">Terug</button></p>
+    </div>`;
   } else {
     el.innerHTML=`<div class="card"><h1>Vermogenstool</h1>
     <p class="muted" style="margin:8px 0 18px">Alles wat je invult staat versleuteld op dit apparaat. Alleen wie de wachtzin kent, kan het lezen.</p>
@@ -250,25 +324,48 @@ function slot(msg){
     <div class="field"><label for="n2">Naam van je partner</label><input id="n2" required maxlength="30" autocomplete="off"></div>
     <div class="field"><label for="pw">Wachtzin (minimaal 12 tekens, bijvoorbeeld vier losse woorden)</label><input id="pw" type="password" minlength="12" required autocomplete="new-password"></div>
     <div class="field"><label for="pw2">Wachtzin nog een keer</label><input id="pw2" type="password" minlength="12" required autocomplete="new-password"></div>
+    <div class="field"><label for="kn0">Kluisnaam om op al je apparaten gelijk te lopen, bijvoorbeeld je e-mailadres (mag leeg blijven)</label><input id="kn0" minlength="5" maxlength="80" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
     <p class="note w">Bewaar de wachtzin goed. Zonder wachtzin zijn de gegevens niet terug te halen, ook niet door iemand anders.</p>
     <p class="err" role="alert" id="err">${esc(msg||'')}</p>
     <button class="primary" style="width:100%">Huishouden aanmaken</button></form>
-    <p style="margin-top:14px"><button class="ghost" data-act="kies" style="width:100%">Ik heb al een versleuteld bestand</button></p>
+    <p style="margin-top:14px"><button class="ghost" data-act="slotAanmeld" style="width:100%">Ik heb al een huishouden op een ander apparaat</button></p>
+    <p style="margin-top:8px"><button class="ghost" data-act="kies" style="width:100%">Ik heb een versleuteld bestand</button></p>
     </div><input type="file" id="file" hidden>`;
   }
   el.querySelector('input:not([type=file])')?.focus();
 }
-function start(st,naar){ S=st; if(naar) tab=naar; $('#slot').hidden=true; $('#slot').innerHTML=''; $('#app').hidden=false; render(); wakker(); }
+function start(st,naar){ S=st; if(naar) tab=naar; slotModus='nieuw'; $('#slot').hidden=true; $('#slot').innerHTML=''; $('#app').hidden=false; syncTekst=''; render(); wakker(); if(S.sync) haal(); }
 function wakker(){ clearTimeout(idleT); if(S) idleT=setTimeout(()=>slot('Vergrendeld na tien minuten zonder activiteit.'),IDLE_MS); }
 
 document.addEventListener('submit',async e=>{
-  e.preventDefault(); const err=$('#err'), btn=e.target.querySelector('button.primary');
+  e.preventDefault(); const err=e.target.querySelector('.err')||$('#err'), btn=e.target.querySelector('button.primary'), terug=(tekst,knop)=>{ err.textContent=tekst; btn.disabled=false; btn.textContent=knop; };
   try{
     if(e.target.id==='f-nieuw'){
       const pw=$('#pw').value; if(pw!==$('#pw2').value){err.textContent='De twee wachtzinnen zijn niet gelijk.';return}
       btn.disabled=true; btn.textContent='Bezig met versleutelen…';
       salt=crypto.getRandomValues(new Uint8Array(16)); key=await derive(pw,salt,ITER);
-      S=leeg($('#n1').value.trim(),$('#n2').value.trim()); await save(); start(S,'instellingen');
+      const kn=$('#kn0').value.trim(); let k=null;
+      if(kn){ k=await sleutels(kn,pw); let g; try{ g=await dienst('GET',k.id); }catch(x){ terug('Geen verbinding met de opslag. Probeer het opnieuw, of laat de kluisnaam leeg en zet gelijklopen later aan.','Huishouden aanmaken'); return; }
+        if(g.status===200){ terug('Met deze kluisnaam en wachtzin bestaat al een huishouden. Kies "Ik heb al een huishouden op een ander apparaat" om het te openen.','Huishouden aanmaken'); return; } }
+      S=leeg($('#n1').value.trim(),$('#n2').value.trim()); if(k){ S.sync=k; zetStat({rev:0,vuil:true}); } else localStorage.removeItem(KEY+'.sync');
+      await save(); start(S,'instellingen');
+    }
+    if(e.target.id==='f-aanmeld'){
+      btn.disabled=true; btn.textContent='Bezig met ophalen…';
+      const pw=$('#pw').value, k=await sleutels($('#kn').value,pw); let g;
+      try{ g=await dienst('GET',k.id); }catch(x){ terug('Geen verbinding met de opslag. Controleer je internet en probeer het opnieuw.','Aanmelden'); return; }
+      if(g.status!==200){ terug('Geen huishouden gevonden met deze kluisnaam en wachtzin. Controleer beide; in de wachtzin tellen hoofdletters mee.','Aanmelden'); return; }
+      const st=migreer(await ontpak(g.data.blob,k.key)); st.sync=k;
+      salt=crypto.getRandomValues(new Uint8Array(16)); key=await derive(pw,salt,ITER); S=st;
+      localStorage.setItem(KEY,await seal()); zetStat({rev:g.data.rev,vuil:false}); start(S);
+    }
+    if(e.target.id==='f-sync'){
+      const pw=$('#spw').value, naam=$('#skn').value.trim(); btn.disabled=true; btn.textContent='Bezig…';
+      try{ await open(localStorage.getItem(KEY),pw); }catch(x){ terug('Deze wachtzin klopt niet.','Gelijklopen aanzetten'); return; }
+      const k=await sleutels(naam,pw); let g;
+      try{ g=await dienst('GET',k.id); }catch(x){ terug('Geen verbinding met de opslag. Probeer het later opnieuw.','Gelijklopen aanzetten'); return; }
+      if(g.status===200){ terug('Met deze kluisnaam en wachtzin bestaat al een huishouden. Kies een andere kluisnaam.','Gelijklopen aanzetten'); return; }
+      S.sync=k; zetStat({rev:0,vuil:true}); await save(); render();
     }
     if(e.target.id==='f-open'){
       btn.disabled=true; btn.textContent='Bezig met openen…';
@@ -277,13 +374,15 @@ document.addEventListener('submit',async e=>{
       if(pending&&localStorage.getItem(KEY)){
         if(!confirm('Dit bestand vervangt wat nu op dit apparaat staat'+(r.st.gewijzigd?' (bestand laatst gewijzigd op '+new Date(r.st.gewijzigd).toLocaleString('nl-NL')+')':'')+'. Doorgaan?')){ pending=null; slot(); return; }
       }
-      salt=r.salt; key=r.key||await derive(r.pw,salt,ITER); S=migreer(r.st); pending=null;
+      salt=r.salt; key=r.key||await derive(r.pw,salt,ITER); S=migreer(r.st); if(pending) zetStat({rev:0,vuil:false}); pending=null;
       localStorage.setItem(KEY,await seal()); start(S);
     }
     if(e.target.id==='f-pw'){
       const a=$('#np1').value; if(a!==$('#np2').value){err.textContent='De twee wachtzinnen zijn niet gelijk.';return}
-      btn.disabled=true; salt=crypto.getRandomValues(new Uint8Array(16)); key=await derive(a,salt,ITER); await save();
-      render(); alert('De wachtzin is gewijzigd. Sla een nieuw versleuteld bestand op voor je partner.');
+      btn.disabled=true; salt=crypto.getRandomValues(new Uint8Array(16)); key=await derive(a,salt,ITER);
+      const oud=S.sync; if(oud){ S.sync=await sleutels(oud.naam,a); zetStat({rev:0,vuil:true}); }
+      await save(); if(oud) dienst('DELETE',oud.id,{token:oud.token}).catch(()=>{});
+      render(); alert(oud?'De wachtzin is gewijzigd. Wis het huishouden op je andere apparaten en meld je daar opnieuw aan met de kluisnaam en de nieuwe wachtzin.':'De wachtzin is gewijzigd. Sla een nieuw versleuteld bestand op voor je partner.');
     }
   }catch(x){ console.error(x); if(err) err.textContent='Er ging iets mis. Probeer het opnieuw.'; if(btn) btn.disabled=false; }
 });
@@ -298,6 +397,7 @@ document.addEventListener('change',e=>{
 function render(){
   $('#titel').textContent='Vermogenstool';
   $('#stand').textContent='Van '+S.personen.join(' en ')+(S.gewijzigd?'. Laatst gewijzigd: '+new Date(S.gewijzigd).toLocaleString('nl-NL',{dateStyle:'long',timeStyle:'short'}):'');
+  $('#sync').textContent=S.sync?syncTekst:'';
   $('#nav').innerHTML=TABS.map(t=>`<button data-tab="${t[0]}" ${tab===t[0]?'aria-current="page"':''}>${t[1]}</button>`).join('');
   $('#view').innerHTML=({overzicht:vOverzicht,vermogen:vVermogen,kosten:vKosten,spreiding:vSpreiding,doelen:vDoelen,instellingen:vInst})[tab]();
 }
@@ -459,8 +559,18 @@ function vInst(){
       <div><label for="bsrt">Buffer staat in</label><select id="bsrt" data-k="buffer.soort" data-t="txt">${soortOpts(S.buffer.soort)}</select></div>
       ${inp('inflatie',S.inflatie,'rente','Inflatie % per jaar')}</div>
       <p style="margin-top:14px;display:flex;gap:10px;align-items:center"><input type="checkbox" id="infl" data-k="inflatieAan" data-t="bool" ${S.inflatieAan?'checked':''}><label for="infl" style="margin:0;color:var(--ink);font-size:1rem">Doelbedragen laten meegroeien met inflatie</label></p></div></div>
-  <div class="card"><h2 style="margin-bottom:8px">Samen gebruiken</h2>
-    <p>Sla het versleutelde bestand op en geef het aan je partner, samen met dit programma. Je partner opent het met dezelfde wachtzin. Wie het laatst wijzigde, slaat opnieuw op en deelt het bestand; het nieuwste bestand vervangt het oude.</p>
+  ${S.sync?`<div class="card"><h2 style="margin-bottom:8px">Gelijklopen op al je apparaten</h2>
+    <p>Staat aan met kluisnaam <b>${esc(S.sync.naam)}</b>. Op een ander apparaat open je de Vermogenstool, kies je "Ik heb al een huishouden op een ander apparaat" en vul je deze kluisnaam en jullie wachtzin in. Wijzigingen gaan daarna vanzelf mee, ook die in de instellingen.</p>
+    <p class="muted small" style="margin-top:8px">In de opslag in Amsterdam staat alleen een versleutelde kopie. Zonder jullie wachtzin kan niemand die lezen, ook de beheerder van de opslag niet.</p>
+    <p style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap"><button data-act="syncUit">Uitzetten op dit apparaat</button><button class="danger" data-act="syncWeg">Kopie in de opslag verwijderen</button></p></div>`
+  :`<div class="card"><h2 style="margin-bottom:8px">Gelijklopen op al je apparaten</h2>
+    <p>Zet dit aan om op je telefoon en je pc met dezelfde gegevens en instellingen te werken. Er gaat dan een versleutelde kopie naar een opslag in Amsterdam. Zonder jullie wachtzin kan niemand die lezen, ook de beheerder van de opslag niet.</p>
+    <form id="f-sync" style="margin-top:12px"><div class="grid g2">
+      <div class="field"><label for="skn">Kluisnaam, bijvoorbeeld je e-mailadres</label><input id="skn" required minlength="5" maxlength="80" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
+      <div class="field"><label for="spw">Jullie wachtzin, ter controle</label><input id="spw" type="password" required autocomplete="current-password"></div></div>
+      <p class="err" role="alert"></p><button class="primary">Gelijklopen aanzetten</button></form></div>`}
+  <div class="card"><h2 style="margin-bottom:8px">Delen met een bestand</h2>
+    <p>Zonder gelijklopen kan het ook: sla het versleutelde bestand op en open het op het andere apparaat met dezelfde wachtzin. Het nieuwste bestand vervangt het oude.</p>
     <p style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap"><button class="primary" data-act="export">Versleuteld bestand opslaan</button><button data-act="kiesIn">Bestand van je partner openen</button></p><input type="file" id="file" hidden></div>
   <div class="grid g2"><div class="card"><h2 style="margin-bottom:12px">Wachtzin wijzigen</h2><form id="f-pw">
       <div class="field"><label for="np1">Nieuwe wachtzin (minimaal 12 tekens)</label><input id="np1" type="password" minlength="12" required autocomplete="new-password"></div>
@@ -504,6 +614,7 @@ document.addEventListener('click',async e=>{
   const act=b.dataset.act; if(!act) return;
   if(act==='kies'||act==='kiesIn'){ $('#file').click(); return; }
   if(act==='annuleer'){ pending=null; slot(); return; }
+  if(act==='slotAanmeld'||act==='slotNieuw'){ if(S) return; slotModus=act==='slotAanmeld'?'aanmeld':'nieuw'; slot(); return; }
   if(!S) return;
   if(act==='lock'){ slot(); return; }
   if(act==='export'){
@@ -512,7 +623,13 @@ document.addEventListener('click',async e=>{
       if(navigator.canShare({files:[f]})){ try{ await navigator.share({files:[f]}); return; }catch(x){ if(x.name==='AbortError') return; } } }
     const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download=naam; a.click(); setTimeout(()=>URL.revokeObjectURL(a.href),1000); return;
   }
-  if(act==='wis'){ if(confirm('Alles op dit apparaat wissen? Dit kan niet ongedaan worden gemaakt. Sla eerst een versleuteld bestand op als je de gegevens wilt bewaren.')){ localStorage.removeItem(KEY); slot(); } return; }
+  if(act==='wis'){ if(confirm('Alles op dit apparaat wissen? Dit kan niet ongedaan worden gemaakt. Sla eerst een versleuteld bestand op als je de gegevens wilt bewaren.')){ localStorage.removeItem(KEY); localStorage.removeItem(KEY+'.sync'); slot(); } return; }
+  if(act==='syncUit'||act==='syncWeg'){
+    const weg=act==='syncWeg';
+    if(!confirm(weg?'De versleutelde kopie in de opslag verwijderen? Elk apparaat houdt wat er nu op staat, maar ze lopen niet meer gelijk.':'Gelijklopen uitzetten op dit apparaat? De gegevens blijven hier staan, maar wijzigingen gaan niet meer mee.')) return;
+    if(weg){ try{ const r=await dienst('DELETE',S.sync.id,{token:S.sync.token}); if(r.status!==200) throw 0; }catch(x){ alert('Verwijderen lukt nu niet. Probeer het later opnieuw.'); return; } }
+    delete S.sync; localStorage.removeItem(KEY+'.sync');
+  }
   if(act==='zet') zet(b.dataset.k,b.dataset.v);
   if(act==='modusDoel'){
     const d=S.doelen[+b.dataset.i], v=b.dataset.v; if(d.modus===v) return;
